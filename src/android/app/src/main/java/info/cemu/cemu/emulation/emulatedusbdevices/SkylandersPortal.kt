@@ -1,5 +1,9 @@
 package info.cemu.cemu.emulation.emulatedusbdevices
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,12 +12,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -32,15 +38,64 @@ fun SkylandersPortalTab(
     onClear: (Int) -> Unit,
     onCreate: (Int, Int) -> Unit
 ) {
+    val context = LocalContext.current
     var showCreateDialog by remember { mutableStateOf(false) }
     var showInstalledFigures by remember { mutableStateOf(false) }
     var selectForSlot by remember { mutableStateOf<Int?>(null) }
+    var bleStatus by remember { mutableStateOf("BLE Portal: Disconnected") }
+
+    val bleManager = remember {
+        BlePortalManager(
+            context = context,
+            onFigurePresent = {
+                val targetFigure = installedFigures.firstOrNull()
+                if (targetFigure != null && skylanderSlots[0] == null) {
+                    onLoadFigure(targetFigure, 0)
+                }
+            },
+            onFigureAbsent = {
+                if (skylanderSlots[0] != null) {
+                    onClear(0)
+                }
+            },
+            onStatusChanged = { status -> bleStatus = "BLE Portal: $status" }
+        )
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants.values.all { it }) {
+            bleManager.startScan()
+        } else {
+            bleStatus = "BLE Portal: Bluetooth permission denied"
+        }
+    }
+
+    DisposableEffect(bleManager) {
+        onDispose { bleManager.disconnect() }
+    }
 
     EmulatedUSBDeviceTabContent {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { showCreateDialog = true }) { Text(tr("Create")) }
             Button(onClick = { showInstalledFigures = true }) { Text(tr("Manage list")) }
+            Button(onClick = {
+                val neededPermissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    arrayOf(
+                        Manifest.permission.BLUETOOTH_SCAN,
+                        Manifest.permission.BLUETOOTH_CONNECT
+                    )
+                } else {
+                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+                }
+                permissionLauncher.launch(neededPermissions)
+            }) {
+                Text("BLE Portal")
+            }
         }
+
+        Text(text = bleStatus, fontSize = 14.sp)
 
         for (i in 0..<NativeEmulatedUSBDevices.MAX_SKYLANDERS) {
             val slot = skylanderSlots[i]
