@@ -1,4 +1,4 @@
-package info.cemu.cemu.portal
+package info.cemu.cemu.emulation.emulatedusbdevices
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -25,8 +25,9 @@ import java.util.UUID
 @SuppressLint("MissingPermission")
 class BlePortalManager(
     private val context: Context,
-    private val onStatusChanged: (String) -> Unit = {},
-    private val onOccupancyChanged: (slotIndex: Int, present: Boolean, rawPayload: ByteArray) -> Unit = { _, _, _ -> }
+    private val onFigurePresent: () -> Unit = {},
+    private val onFigureAbsent: () -> Unit = {},
+    private val onStatusChanged: (String) -> Unit = {}
 ) {
     companion object {
         private const val TAG = "BlePortalManager"
@@ -43,12 +44,11 @@ class BlePortalManager(
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-    private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager?.adapter
+    private val bluetoothAdapter: BluetoothAdapter? =
+        (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
     private val scanner get() = bluetoothAdapter?.bluetoothLeScanner
 
     private var bluetoothGatt: BluetoothGatt? = null
-    private var writeCharacteristic: BluetoothGattCharacteristic? = null
     private var targetDevice: BluetoothDevice? = null
 
     @Volatile
@@ -61,14 +61,13 @@ class BlePortalManager(
     private val scanTimeoutRunnable = Runnable {
         if (isScanning && !isConnecting && !isConnected) {
             stopScanInternal()
-            onStatusChanged("BLE scan timed out — tap scan to retry")
+            onStatusChanged("Scan timed out — tap BLE Portal to retry")
         }
     }
 
     private val connectTimeoutRunnable = Runnable {
         if (isConnecting && !isConnected) {
-            Log.w(TAG, "Connection attempt timed out")
-            scheduleRetry("Connection timed out on Android 15, retrying...")
+            scheduleRetry("Connection timed out, retrying...")
         }
     }
 
@@ -78,7 +77,7 @@ class BlePortalManager(
             startGattConnect(device)
         } else if (!isConnected) {
             isConnecting = false
-            onStatusChanged("Could not connect to BLE portal after retries")
+            onStatusChanged("Could not connect after retries")
         }
     }
 
@@ -97,7 +96,7 @@ class BlePortalManager(
             mainHandler.post {
                 stopScanInternal()
                 isConnecting = false
-                onStatusChanged("BLE scan failed (code $errorCode)")
+                onStatusChanged("Scan failed (code $errorCode)")
             }
         }
     }
@@ -112,9 +111,8 @@ class BlePortalManager(
                 connectAttempts = 0
                 bluetoothGatt = gatt
                 lastKnownAddress = gatt.device?.address
-
                 mainHandler.post {
-                    onStatusChanged("Connected to ${gatt.device?.name ?: gatt.device?.address} — discovering services...")
+                    onStatusChanged("Connected — discovering services...")
                     gatt.discoverServices()
                 }
             } else {
@@ -122,18 +120,17 @@ class BlePortalManager(
                 isConnecting = false
                 isConnected = false
                 closeGattQuietly(gatt)
-
                 mainHandler.post {
                     if (wasConnected) {
-                        onStatusChanged("Portal disconnected — reconnecting...")
+                        onStatusChanged("Disconnected — reconnecting...")
                         targetDevice?.let {
                             connectAttempts = 0
                             startGattConnect(it)
                         }
                     } else if (targetDevice != null) {
-                        scheduleRetry("GATT state $status / $newState, retrying...")
+                        scheduleRetry("Connect failed ($status/$newState), retrying...")
                     } else {
-                        onStatusChanged("Portal disconnected")
+                        onStatusChanged("Disconnected")
                     }
                 }
             }
@@ -141,33 +138,18 @@ class BlePortalManager(
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                mainHandler.post {
-                    scheduleRetry("Service discovery failed ($status), retrying...")
-                }
+                mainHandler.post { scheduleRetry("Service discovery failed, retrying...") }
                 return
             }
-
             val service = gatt.getService(PORTAL_SERVICE_UUID)
-            if (service == null) {
-                Log.w(TAG, "Portal service $PORTAL_SERVICE_UUID not found")
+            val notifyChar = service?.getCharacteristic(PORTAL_NOTIFY_UUID)
+            if (service == null || notifyChar == null) {
                 closeGattQuietly(gatt)
                 isConnected = false
-                mainHandler.post {
-                    onStatusChanged("Connected device is missing Portal service")
-                }
+                mainHandler.post { onStatusChanged("Portal GATT service not found") }
                 return
             }
-
-            writeCharacteristic = service.getCharacteristic(PORTAL_WRITE_UUID)
-            val notifyCharacteristic = service.getCharacteristic(PORTAL_NOTIFY_UUID)
-
-            if (notifyCharacteristic != null) {
-                enableNotifications(gatt, notifyCharacteristic)
-            } else {
-                mainHandler.post {
-                    onStatusChanged("Portal ready (notify characteristic missing)")
-                }
-            }
+            enableNotifications(gatt, notifyChar)
         }
 
         override fun onDescriptorWrite(
@@ -177,11 +159,7 @@ class BlePortalManager(
         ) {
             if (descriptor.uuid == CCCD_UUID) {
                 mainHandler.post {
-                    if (status == BluetoothGatt.GATT_SUCCESS) {
-                        onStatusChanged("Skylanders BLE Portal ready")
-                    } else {
-                        onStatusChanged("Portal connected (notification setup status $status)")
-                    }
+                    onStatusChanged(if (status == BluetoothGatt.GATT_SUCCESS) "Ready" else "Connected")
                 }
             }
         }
@@ -210,17 +188,13 @@ class BlePortalManager(
 
     fun hasRequiredPermissions(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val scanOk = ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
+            return ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
+                PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
                 PackageManager.PERMISSION_GRANTED
-            val connectOk = ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
-                PackageManager.PERMISSION_GRANTED
-            return scanOk && connectOk
         }
-        val fineLoc = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+        return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
-        val coarseLoc = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED
-        return fineLoc || coarseLoc
     }
 
     fun startScan() {
@@ -229,17 +203,15 @@ class BlePortalManager(
         mainHandler.removeCallbacks(connectTimeoutRunnable)
 
         if (!hasRequiredPermissions()) {
-            onStatusChanged("Grant Nearby devices permission in Android settings")
+            onStatusChanged("Bluetooth permission missing")
             return
         }
-        if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
-            onStatusChanged("Turn on Bluetooth first")
+        if (bluetoothAdapter?.isEnabled != true) {
+            onStatusChanged("Turn on Bluetooth")
             return
         }
-
-        val leScanner = scanner
-        if (leScanner == null) {
-            onStatusChanged("Bluetooth LE scanner unavailable")
+        val leScanner = scanner ?: run {
+            onStatusChanged("BLE scanner unavailable")
             return
         }
 
@@ -258,13 +230,13 @@ class BlePortalManager(
             .setReportDelay(0L)
             .build()
 
-        onStatusChanged("Scanning for Skylander BLE Portal...")
+        onStatusChanged("Scanning...")
         try {
             leScanner.startScan(null, settings, scanCallback)
             mainHandler.postDelayed(scanTimeoutRunnable, SCAN_TIMEOUT_MS)
         } catch (ex: Exception) {
             isScanning = false
-            onStatusChanged("Failed to start BLE scan: ${ex.message}")
+            onStatusChanged("Scan error: ${ex.message}")
         }
     }
 
@@ -280,52 +252,23 @@ class BlePortalManager(
         targetDevice = null
         isConnecting = false
         isConnected = false
-        writeCharacteristic = null
         bluetoothGatt?.let {
             closeGattQuietly(it)
             bluetoothGatt = null
         }
     }
 
-    fun writePortalCommand(payload: ByteArray): Boolean {
-        val gatt = bluetoothGatt ?: return false
-        val charac = writeCharacteristic ?: return false
-        if (!isConnected) return false
-
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeCharacteristic(
-                    charac,
-                    payload,
-                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                ) == BluetoothGatt.GATT_SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                charac.value = payload
-                @Suppress("DEPRECATION")
-                charac.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                @Suppress("DEPRECATION")
-                gatt.writeCharacteristic(charac)
-            }
-        } catch (ex: Exception) {
-            Log.e(TAG, "Failed writing to portal", ex)
-            false
-        }
-    }
-
     private fun handleScanResult(result: ScanResult): Boolean {
         if (!isScanning || isConnecting || isConnected) return false
-
         val device = result.device ?: return false
         val name = (device.name ?: result.scanRecord?.deviceName).orEmpty()
         val hasService = result.scanRecord?.serviceUuids?.any { it.uuid == PORTAL_SERVICE_UUID } == true
         val matchesName = name.contains("SKYLAN", ignoreCase = true) ||
             name.contains("PORTAL", ignoreCase = true)
-        val matchesLastAddress = lastKnownAddress != null && device.address.equals(lastKnownAddress, ignoreCase = true)
+        val matchesLastAddress = lastKnownAddress != null &&
+            device.address.equals(lastKnownAddress, ignoreCase = true)
 
-        if (!hasService && !matchesName && !matchesLastAddress) {
-            return false
-        }
+        if (!hasService && !matchesName && !matchesLastAddress) return false
 
         mainHandler.post {
             if (!isScanning || isConnecting || isConnected) return@post
@@ -345,27 +288,18 @@ class BlePortalManager(
         connectAttempts += 1
         isConnecting = true
         isConnected = false
-
-        val label = device.name?.takeIf { it.isNotBlank() } ?: device.address
-        onStatusChanged("Connecting to $label (attempt $connectAttempts/$MAX_CONNECT_RETRIES)...")
+        onStatusChanged("Connecting (${connectAttempts}/${MAX_CONNECT_RETRIES})...")
 
         bluetoothGatt?.let {
             closeGattQuietly(it)
             bluetoothGatt = null
         }
 
-        val gatt = device.connectGatt(
-            context,
-            false,
-            gattCallback,
-            BluetoothDevice.TRANSPORT_LE
-        )
-
+        val gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
         if (gatt == null) {
-            scheduleRetry("connectGatt returned null, retrying...")
+            scheduleRetry("connectGatt null, retrying...")
             return
         }
-
         bluetoothGatt = gatt
         mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS)
     }
@@ -373,13 +307,12 @@ class BlePortalManager(
     private fun scheduleRetry(message: String) {
         mainHandler.removeCallbacks(retryRunnable)
         mainHandler.removeCallbacks(connectTimeoutRunnable)
-
         if (connectAttempts < MAX_CONNECT_RETRIES && targetDevice != null && !isConnected) {
             onStatusChanged(message)
             mainHandler.postDelayed(retryRunnable, RETRY_DELAY_MS)
         } else {
             isConnecting = false
-            onStatusChanged("BLE connection failed after $connectAttempts attempts")
+            onStatusChanged("Connection failed")
         }
     }
 
@@ -387,19 +320,11 @@ class BlePortalManager(
         gatt: BluetoothGatt,
         characteristic: BluetoothGattCharacteristic
     ) {
-        val localEnabled = gatt.setCharacteristicNotification(characteristic, true)
-        if (!localEnabled) {
-            Log.w(TAG, "setCharacteristicNotification returned false")
-        }
-
-        val descriptor = characteristic.getDescriptor(CCCD_UUID)
-        if (descriptor == null) {
-            mainHandler.post {
-                onStatusChanged("Skylanders BLE Portal connected (no CCCD descriptor)")
-            }
+        gatt.setCharacteristicNotification(characteristic, true)
+        val descriptor = characteristic.getDescriptor(CCCD_UUID) ?: run {
+            mainHandler.post { onStatusChanged("Ready") }
             return
         }
-
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
@@ -410,20 +335,17 @@ class BlePortalManager(
                 gatt.writeDescriptor(descriptor)
             }
         } catch (ex: Exception) {
-            Log.e(TAG, "Failed writing CCCD descriptor", ex)
-            mainHandler.post {
-                onStatusChanged("Portal connected (CCCD write error)")
-            }
+            Log.e(TAG, "CCCD write failed", ex)
+            mainHandler.post { onStatusChanged("Connected") }
         }
     }
 
     private fun parsePortalPacket(payload: ByteArray) {
         if (payload.size < 3) return
         val occupancyByte = payload[2].toInt() and 0xFF
-        val present = (occupancyByte and 0x04) != 0 || occupancyByte == 0x04
-        val slotIndex = 0
+        val present = occupancyByte == 0x04 || (occupancyByte and 0x04) != 0
         mainHandler.post {
-            onOccupancyChanged(slotIndex, present, payload)
+            if (present) onFigurePresent() else onFigureAbsent()
         }
     }
 
@@ -433,18 +355,12 @@ class BlePortalManager(
         try {
             scanner?.stopScan(scanCallback)
         } catch (ex: Exception) {
-            Log.w(TAG, "stopScan error", ex)
+            Log.w(TAG, "stopScan failed", ex)
         }
     }
 
     private fun closeGattQuietly(gatt: BluetoothGatt) {
-        try {
-            gatt.disconnect()
-        } catch (_: Exception) {
-        }
-        try {
-            gatt.close()
-        } catch (_: Exception) {
-        }
+        try { gatt.disconnect() } catch (_: Exception) {}
+        try { gatt.close() } catch (_: Exception) {}
     }
 }
